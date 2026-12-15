@@ -48,6 +48,7 @@ impl DesktopState {
         let mut state = self.lock();
         if let Some(layout) = &update.layout {
             state.layout = Some(layout.clone());
+            state.uncertain = false;
         }
         if update.reason != DesktopReason::ThisClient {
             return;
