@@ -674,8 +674,10 @@ where
     }
 }
 
+/// Reads and writes independently: a server that sends an update before it reads
+/// again would otherwise wait for this side forever, and this side for the server.
 async fn async_connection_process_loop<S>(
-    mut stream: S,
+    stream: S,
     mut input_ch: Receiver<ClientMsg>,
     conn_ch: Sender<std::io::Result<Vec<u8>>>,
     mut stop_ch: oneshot::Receiver<()>,
@@ -683,51 +685,39 @@ async fn async_connection_process_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut buffer = [0; 65535];
-    let mut pending = 0;
-
-    loop {
-        tokio::select! {
-            _ = &mut stop_ch => break,
-            _ = conn_ch.closed() => break,
-            permit = conn_ch.reserve(), if pending > 0 => {
-                match permit {
-                    Ok(permit) => {
-                        permit.send(Ok(buffer[..pending].to_vec()));
-                        pending = 0;
-                    }
-                    Err(_) => break,
-                }
-            }
-            result = stream.read(&mut buffer), if pending == 0 => {
-                match result {
-                    Ok(0) => break,
-                    Ok(length) => pending = length,
-                    Err(error) => {
-                        forward_error(error, &conn_ch, &mut stop_ch).await;
-                        break;
-                    }
-                }
-            }
-            message = input_ch.recv() => {
-                let Some(message) = message else { break; };
-                tokio::select! {
-                    biased;
-                    _ = &mut stop_ch => break,
-                    result = message.write(&mut stream) => match result {
-                        Ok(()) => {}
-                        Err(VncError::IoError(error)) => {
-                            forward_error(error, &conn_ch, &mut stop_ch).await;
-                            break;
-                        }
-                        Err(error) => return Err(error),
-                    },
-                }
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let read = async {
+        let mut buffer = vec![0; 65535];
+        loop {
+            let length = reader.read(&mut buffer).await?;
+            if length == 0 || conn_ch.send(Ok(buffer[..length].to_vec())).await.is_err() {
+                return Ok(());
             }
         }
-    }
+    };
+    let write = async {
+        while let Some(message) = input_ch.recv().await {
+            message.write(&mut writer).await?;
+            writer.flush().await?;
+        }
+        Ok(())
+    };
     // Dropping the bridge signals EOF without blocking shutdown on a full queue.
-    Ok(())
+    let result: Result<(), VncError> = tokio::select! {
+        biased;
+        _ = &mut stop_ch => return Ok(()),
+        _ = conn_ch.closed() => return Ok(()),
+        // Before reading, so that a stream of updates does not hold input back.
+        result = write => result,
+        result = read => result,
+    };
+    match result {
+        Err(VncError::IoError(error)) => {
+            forward_error(error, &conn_ch, &mut stop_ch).await;
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Hands a network failure to the decoder, which reports it, so a dead
