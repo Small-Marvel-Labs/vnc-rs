@@ -559,6 +559,13 @@ where
                     if rect.encoding != VncEncoding::Raw && !encodings.contains(&rect.encoding) {
                         return Err(VncError::InvalidImageData);
                     }
+                    // A Mac that scales its updates sends one now and then.
+                    if rect.encoding == VncEncoding::Zrle
+                        && (rect.rect.width == 0 || rect.rect.height == 0)
+                    {
+                        zrle_decoder.skip_empty(stream).await?;
+                        continue;
+                    }
                     if !matches!(
                         rect.encoding,
                         VncEncoding::DesktopSizePseudo

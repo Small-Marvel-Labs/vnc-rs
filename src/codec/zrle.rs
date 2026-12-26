@@ -62,6 +62,32 @@ impl Decoder {
         }
     }
 
+    async fn read_data<S: AsyncRead + Unpin>(input: &mut S) -> Result<Vec<u8>, VncError> {
+        let data_len = input.read_u32().await? as usize;
+        if data_len > crate::limits::MAX_COMPRESSED {
+            return Err(VncError::InvalidImageData);
+        }
+        let mut zlib_data = initialized_vec(data_len);
+        input.read_exact(&mut zlib_data).await?;
+        Ok(zlib_data)
+    }
+
+    /// Reads a rectangle without pixels, as the next one's data depends on it.
+    pub async fn skip_empty<S: AsyncRead + Unpin>(
+        &mut self,
+        input: &mut S,
+    ) -> Result<(), VncError> {
+        let zlib_data = Self::read_data(input).await?;
+        let decompressor = self.decompressor.take().ok_or(VncError::InvalidImageData)?;
+        let mut reader = ZlibReader::new(decompressor, &zlib_data);
+        // It holds at most the byte that starts a tile, so one read takes all of it.
+        if std::io::Read::read(&mut reader, &mut [0; 2])? > 1 {
+            return Err(VncError::InvalidImageData);
+        }
+        self.decompressor = Some(reader.into_inner()?);
+        Ok(())
+    }
+
     pub async fn decode<S, F, Fut>(
         &mut self,
         format: &PixelFormat,
@@ -76,12 +102,7 @@ impl Decoder {
     {
         crate::limits::dimensions(rect.width, rect.height)?;
         format.validate()?;
-        let data_len = input.read_u32().await? as usize;
-        if data_len > crate::limits::MAX_COMPRESSED {
-            return Err(VncError::InvalidImageData);
-        }
-        let mut zlib_data = initialized_vec(data_len);
-        input.read_exact(&mut zlib_data).await?;
+        let zlib_data = Self::read_data(input).await?;
         let decompressor = self.decompressor.take().ok_or(VncError::InvalidImageData)?;
         let mut reader = ZlibReader::new(decompressor, &zlib_data);
 
